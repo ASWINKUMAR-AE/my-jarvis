@@ -760,20 +760,14 @@ function RoutingSection({ sysInfo, onRerank }) {
 // can actually serve (Vertex curated / Gemini-key / Groq / local Ollama). Kept
 // deliberately tiny; the live discovered list supersedes it.
 const FALLBACK_GROUPS = [
-  { label: "Auto", opts: [{ value: "auto", label: "Auto — pick the best model per request" }] },
+  { label: "Auto", opts: [{ value: "auto", label: "Auto — Vireonix AI → OVH Qwen → Kilo AI" }] },
   {
-    label: "Google Gemini",
+    label: "Custom AI Providers",
     opts: [
-      { value: "gemini-3.5-flash",      label: "Gemini 3.5 Flash" },
-      { value: "gemini-2.5-flash",      label: "Gemini 2.5 Flash" },
-      { value: "gemini-2.5-flash-lite", label: "Gemini 2.5 Flash-Lite" },
-    ],
-  },
-  {
-    label: "Groq (cloud · fallback)",
-    opts: [
-      { value: "llama-3.3-70b-versatile", label: "Llama 3.3 70B" },
-      { value: "llama-3.1-8b-instant",    label: "Llama 3.1 8B — fastest" },
+      { value: "vireonix_ai:auto",      label: "Vireonix AI (auto)" },
+      { value: "ovh_qwen:Qwen3.8-27B",  label: "OVH Qwen (Qwen3.8-27B)" },
+      { value: "kilo_ai:kilo-auto/free", label: "Kilo AI (kilo-auto/free)" },
+      { value: "chatgpt_browser:web", label: "ChatGPT Browser — Chrome (user-mediated)" },
     ],
   },
 ];
@@ -796,6 +790,12 @@ const isGemini = (m) => /^(gemini|gemma)/i.test(m || "");
 // line (free-tier quota is metered per key); `tag` says whether using it can cost
 // money — Auto routing will send turns to any provider that has a key.
 const LLM_PROVIDERS = [
+  { id: "vireonix_ai", name: "Vireonix AI", tag: "free", multi: true, ph: "Optional API key", where: "vireonix.ai",
+    note: "Primary default provider — works keyless by default; add an optional key if needed." },
+  { id: "ovh_qwen", name: "OVH Qwen AI", tag: "free", multi: true, ph: "Optional API key", where: "endpoints.ai.cloud.ovh.net",
+    note: "Secondary fallback (Qwen3.8-27B) — works keyless by default; optional key supported." },
+  { id: "kilo_ai", name: "Kilo AI", tag: "free", multi: true, ph: "Optional API key", where: "kilo.ai",
+    note: "Tertiary fallback (kilo-auto/free) — works keyless by default; optional key supported." },
   { id: "groq", name: "Groq", tag: "free", multi: true, ph: "gsk_…", where: "console.groq.com/keys" },
   { id: "gemini", name: "Google Gemini", tag: "free", multi: true, ph: "AIza…", where: "aistudio.google.com/apikey" },
   { id: "openrouter", name: "OpenRouter", tag: "free", multi: true, ph: "sk-or-…", where: "openrouter.ai/keys",

@@ -33,7 +33,46 @@ import httpx
 
 # "Auto" is always offered first — it's the recommended default (complexity routing).
 _AUTO_GROUP = {"label": "Auto", "opts": [
-    {"value": "auto", "label": "Auto — pick the best model per request"}]}
+    {"value": "auto", "label": "Auto — Vireonix AI → OVH Qwen → Kilo AI"}]}
+
+
+def _custom_provider_group(gb=None) -> "tuple[dict | None, dict]":
+    """Build the dropdown group and capability map for configured custom providers."""
+    from . import openai_compat
+    cfg = getattr(gb, "_config", None) if gb is not None else None
+    providers_cfg = (cfg.get("providers") if isinstance(cfg, dict) else None) or {}
+    priority = (cfg.get("provider_priority") if isinstance(cfg, dict) else None) or openai_compat.DEFAULT_PROVIDER_PRIORITY
+    ordered = [p for p in priority if p in openai_compat.CUSTOM_PROVIDERS]
+    for p in openai_compat.DEFAULT_PROVIDER_PRIORITY:
+        if p not in ordered:
+            ordered.append(p)
+
+    opts: list[dict] = []
+    caps: dict[str, dict] = {}
+    for pid in ordered:
+        meta = openai_compat.CUSTOM_PROVIDERS[pid]
+        pcfg = providers_cfg.get(pid) if isinstance(providers_cfg.get(pid), dict) else {}
+        if pcfg.get("enabled", True) is False:
+            continue
+        model_id = str(pcfg.get("model") or meta["model"]).strip() or meta["model"]
+        val = f"{pid}:{model_id}"
+        opts.append({"value": val, "label": f"{meta['name']} ({model_id})"})
+        caps[val] = {
+            "tools": bool(meta["capabilities"].get("tools", True)),
+            "vision": bool(meta["capabilities"].get("vision", False)),
+            "streaming": bool(meta["capabilities"].get("streaming", True)),
+        }
+    from . import chatgpt_browser
+    opts.append({
+        "value": chatgpt_browser.MODEL_ID,
+        "label": "ChatGPT Browser — Chrome (user-mediated)",
+    })
+    caps[chatgpt_browser.MODEL_ID] = {
+        "tools": False,
+        "vision": False,
+        "streaming": False,
+    }
+    return {"label": "Custom AI Providers", "opts": opts}, caps
 
 # Vertex has no per-key list endpoint → a curated verified-callable set, kept in
 # sync with gemini_bridge.py's module docstring (those are confirmed callable on
@@ -159,17 +198,23 @@ def _cred_hash() -> str:
     """A stable hash of the credentials that determine the model list, so a key
     change invalidates the cache and an unchanged set skips re-fetching."""
     from . import groq_bridge as gb
+    from . import openai_compat
     from . import vertex_auth
     try:
         ollama = gb._ollama_url()
     except Exception:  # noqa: BLE001
         ollama = ""
+    cfg = getattr(gb, "_config", None) or {}
     parts = [
         gb._api_key or "",
         gb._gemini_key or "",
         "vertex" if vertex_auth.enabled() else "",
         ollama,
+        str(cfg.get("ai_provider") or ""),
+        ",".join(cfg.get("provider_priority") or ()),
+        str(cfg.get("providers") or ""),
         *("|".join(gb._extra_keys.get(p) or []) for p in gb.PREFIXED_PROVIDERS),
+        *("|".join(gb._extra_keys.get(p) or []) for p in openai_compat.CUSTOM_PROVIDERS),
     ]
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
 
@@ -187,6 +232,9 @@ async def refresh(force: bool = False) -> list:
         return _cache["groups"]
 
     groups = [_AUTO_GROUP]
+    custom_group, caps = _custom_provider_group(gb)
+    if custom_group:
+        groups.append(custom_group)
 
     # ── Google Gemini ── Vertex (curated) takes precedence as the active path;
     # otherwise discover from the Developer-API key.
@@ -230,7 +278,6 @@ async def refresh(force: bool = False) -> list:
 
     # ── NVIDIA / Mistral / OpenRouter ── OpenAI-compatible; ids get a provider
     # prefix because these catalogs overlap each other and Groq's.
-    caps: dict = {}
     for provider in gb.PREFIXED_PROVIDERS:
         keys = gb._extra_keys.get(provider) or []
         if not keys:
@@ -310,13 +357,15 @@ def cached() -> list:
     the dropdown is never empty."""
     if _cache["groups"] is not None:
         return _cache["groups"]
-    return [
-        _AUTO_GROUP,
-        {"label": "Google Gemini",
-         "opts": [{"value": v, "label": l} for v, l in _VERTEX_CURATED]},
-        {"label": "Groq (cloud · fallback)",
-         "opts": [{"value": v, "label": l} for v, l in _GROQ_CURATED]},
-    ]
+    try:
+        from . import groq_bridge as gb
+    except Exception:  # noqa: BLE001
+        gb = None
+    custom_group, _caps = _custom_provider_group(gb)
+    out = [_AUTO_GROUP]
+    if custom_group:
+        out.append(custom_group)
+    return out
 
 
 def first_ollama() -> str:

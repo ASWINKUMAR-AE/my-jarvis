@@ -12,7 +12,7 @@ export default function Onboarding({ sysInfo, onSave, onExplore }) {
   const [storageDir, setStorageDir] = useState(defaultStorage);
   const [touched, setTouched] = useState(false);
 
-  const hasAnyKey = groqKey.trim() || geminiKey.trim() || sysInfo.has_groq_key || sysInfo.has_gemini_key;
+  const hasAnyKey = groqKey.trim() || geminiKey.trim() || sysInfo.has_groq_key || sysInfo.has_gemini_key || sysInfo.has_custom_providers;
   const hasStorage = storageDir.trim().length > 0;
   const canFinish = hasAnyKey && hasStorage;
 

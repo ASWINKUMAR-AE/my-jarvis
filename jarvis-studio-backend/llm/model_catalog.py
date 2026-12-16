@@ -56,6 +56,8 @@ KNOWN: "list[tuple[str, float, str, str]]" = [
     (r"^gpt-oss-safeguard", -1, "", "classifier"),
     # ── Qwen / Kimi / GLM / DeepSeek / MiniMax ────────────────────────────────
     (r"^qwen3\.8-27b", 26, "mid", "AA 20-34 by effort"),
+    (r"^kilo-auto", 24, "mid", "Kilo AI free router"),
+    (r"^auto$", 28, "mid", "Vireonix AI auto router"),
     (r"^qwen3\.6-35b", 18, "mid", "AA 18"),
     (r"^qwen3\.5-9b", 14, "fast", "AA 14"),
     (r"^qwen3\.5-4b", 13, "fast", "AA 13"),
@@ -141,7 +143,8 @@ def normalize(model: str) -> str:
     """'openrouter:nvidia/nemotron-3-super-120b-a12b:free' → 'nemotron-3-super-120b-a12b'."""
     m = (model or "").strip().lower()
     head, sep, rest = m.partition(":")
-    if sep and head in ("nvidia", "mistral", "openrouter", "openai", "anthropic", "xai", "meta"):
+    if sep and head in ("nvidia", "mistral", "openrouter", "openai", "anthropic", "xai", "meta",
+                        "vireonix_ai", "ovh_qwen", "kilo_ai"):
         m = rest
     return m.removesuffix(":free").rsplit("/", 1)[-1]
 

@@ -4139,8 +4139,8 @@ async def handle_set_config(data) -> None:
         set_whisper_stt(data["stt"])
     # API keys (onboarding + Settings). Stored in the git-ignored secret store,
     # never echoed back. Blank values are ignored by set_api_keys.
-    from llm.groq_bridge import PREFIXED_PROVIDERS
-    llm_keys = {"groq_api_key", "gemini_api_key"} | {f"{p}_api_key" for p in PREFIXED_PROVIDERS}
+    from llm.groq_bridge import ALL_PREFIXED_PROVIDERS
+    llm_keys = {"groq_api_key", "gemini_api_key"} | {f"{p}_api_key" for p in ALL_PREFIXED_PROVIDERS}
     key_updates = {k: data[k] for k in (*llm_keys,
                                         "picovoice_key", "spotify_client_id",
                                         "spotify_client_secret", "spotify_redirect_uri",
@@ -4223,6 +4223,16 @@ async def handle_set_config(data) -> None:
     if "native_tools" in data:
         from llm.groq_bridge import set_native_tools
         set_native_tools(data["native_tools"])
+    # Custom OpenAI-compatible provider routing (Vireonix AI / OVH Qwen / Kilo AI).
+    if "ai_provider" in data:
+        from llm.groq_bridge import set_ai_provider
+        set_ai_provider(data["ai_provider"])
+    if "provider_priority" in data and isinstance(data["provider_priority"], list):
+        from llm.groq_bridge import set_provider_priority
+        set_provider_priority(data["provider_priority"])
+    if "providers" in data and isinstance(data["providers"], dict):
+        from llm.groq_bridge import set_providers
+        set_providers(data["providers"])
     # Provider EDITION (Phase 4): vertex / gemini / offline. Changing it flips
     # vertex_auth.enabled() and the resolve_model routing, so re-discover models.
     if "provider_mode" in data:
@@ -4252,7 +4262,7 @@ async def handle_set_config(data) -> None:
     # If a model-relevant credential changed, re-discover the available models in
     # the background and re-broadcast (the newly-added key's models then appear in
     # the dropdown). Off the save round-trip so Settings still closes instantly.
-    if ((llm_keys | {"provider_mode"}) & set(data)) or remove \
+    if ((llm_keys | {"provider_mode", "ai_provider", "provider_priority", "providers"}) & set(data)) or remove \
             or "ollama_url" in data:
         _track_task(_refresh_models(force=True), "model discovery refresh")
 
@@ -5205,6 +5215,10 @@ async def wake_word_loop(detector: WakeWordDetector) -> None:
 
     detector_start()
 
+    from transcription import windows_speech as _win_speech
+    if not get_api_key() and _win_speech.is_available():
+        print("[Whisper] No GROQ_API_KEY configured; using Windows built-in speech recognition fallback.", flush=True)
+
     await emit("status", "idle")
     print("[Jarvis] Ready. Say 'Hey Jarvis' to activate.\n", flush=True)
 
@@ -5268,7 +5282,12 @@ async def wake_word_loop(detector: WakeWordDetector) -> None:
 
                 text = None
                 if clip is not None:
-                    text = await _command_from_clip(*clip)
+                    try:
+                        text = await _command_from_clip(*clip)
+                    except TranscriptionError:
+                        if get_api_key() or not _win_speech.is_available():
+                            raise
+                        text = await _win_speech.transcribe_clip_command(*clip)
                     if text == "":                  # a false wake, or nothing said
                         await emit("status", "idle")
                         continue
@@ -5280,7 +5299,10 @@ async def wake_word_loop(detector: WakeWordDetector) -> None:
                     if not always_on:
                         await asyncio.sleep(0.45)
 
-                    text = await transcribe()
+                    if not get_api_key() and _win_speech.is_available():
+                        text = await _win_speech.transcribe_mic()
+                    else:
+                        text = await transcribe()
 
                 if not text:
                     print("[Jarvis] No speech detected.", flush=True)
@@ -5485,6 +5507,26 @@ async def main(use_text: bool) -> None:
     if _user_coords:
         places.set_user_coords(_user_coords[0], _user_coords[1])
 
+    from llm import chatgpt_browser as _cgpt_browser
+
+    async def _mediate_chatgpt_browser(prompt_text: str, url: str) -> str:
+        if not consented("chatgpt_browser"):
+            ok_perm = await request_permission(
+                "chatgpt_browser",
+                f"open Chrome at {url} for your ChatGPT Browser request",
+            )
+            if not ok_perm:
+                return ""
+            grant("chatgpt_browser")
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, _cgpt_browser.open_chatgpt_in_chrome, url)
+        return await request_clarification(
+            f"Chrome is open at {url}. Submit your prompt in ChatGPT and paste "
+            f"the response below (or leave blank to cancel/fall back):\n\n{prompt_text[:1200]}",
+            timeout=180.0,
+        )
+
+    _cgpt_browser.set_mediator(_mediate_chatgpt_browser)
     await initialize()
     set_transcriber_stt(get_stt())
     # Discover the per-key model list in the background (Phase 3), then re-broadcast

@@ -34,6 +34,9 @@ _KEYS: "dict[str, tuple[str, ...]]" = {
     "nvidia_api_key": ("NVIDIA_API_KEY",),
     "mistral_api_key": ("MISTRAL_API_KEY",),
     "openrouter_api_key": ("OPENROUTER_API_KEY",),
+    "vireonix_ai_api_key": ("VIREONIX_API_KEY",),
+    "ovh_qwen_api_key": ("OVH_QWEN_API_KEY",),
+    "kilo_ai_api_key": ("KILO_AI_API_KEY",),
     # Paid providers: Settings only, deliberately no env-var fallback - a stray
     # OPENAI_API_KEY in a dev shell would otherwise put paid models into Auto
     # routing without the user ever choosing that.

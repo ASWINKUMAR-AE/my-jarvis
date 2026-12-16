@@ -13,6 +13,7 @@ at `reasoning_effort="low"` to keep voice latency snappy and only ever read
 """
 
 import asyncio
+import contextvars
 import datetime as _dt
 import json
 import os
@@ -32,10 +33,12 @@ import memory_store
 import routines
 import skill_files
 from server.websocket_server import emit
+from . import chatgpt_browser
 from . import gemini_bridge
 from . import live_tools
 from . import model_discovery
 from . import model_ranker
+from . import openai_compat
 from . import quota
 from . import vertex_auth
 
@@ -47,7 +50,13 @@ GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 # so one wire path serves them all. Groq ids stay bare (back-compat with saved
 # configs); the others are stored as "<provider>:<id>" because their catalogs
 # overlap — NVIDIA and OpenRouter both serve "openai/gpt-oss-20b", for one.
+CUSTOM_PROVIDERS = openai_compat.CUSTOM_PROVIDERS
+DEFAULT_PROVIDER_PRIORITY = list(openai_compat.DEFAULT_PROVIDER_PRIORITY)
+
 OPENAI_COMPAT = {
+    "vireonix_ai": CUSTOM_PROVIDERS["vireonix_ai"]["base_url"],
+    "ovh_qwen": CUSTOM_PROVIDERS["ovh_qwen"]["base_url"],
+    "kilo_ai": CUSTOM_PROVIDERS["kilo_ai"]["base_url"],
     "groq": GROQ_BASE_URL,
     "nvidia": "https://integrate.api.nvidia.com/v1",
     "mistral": "https://api.mistral.ai/v1",
@@ -60,14 +69,20 @@ OPENAI_COMPAT = {
     "meta": "https://api.llama.com/compat/v1",
 }
 PREFIXED_PROVIDERS = ("nvidia", "mistral", "openrouter", "openai", "anthropic", "xai", "meta")
+ALL_PREFIXED_PROVIDERS = (*PREFIXED_PROVIDERS, *CUSTOM_PROVIDERS.keys())
 
 
 def split_model(model: str) -> "tuple[str, str]":
     """("nvidia", "meta/llama-x") for "nvidia:meta/llama-x"; ("", model) otherwise."""
-    for p in PREFIXED_PROVIDERS:
-        if (model or "").startswith(p + ":"):
-            return p, model[len(p) + 1:]
-    return "", model or ""
+    raw = model or ""
+    if chatgpt_browser.is_chatgpt_browser_model(raw):
+        return chatgpt_browser.PROVIDER_ID, "web"
+    for p in ALL_PREFIXED_PROVIDERS:
+        if raw.startswith(p + ":"):
+            return p, raw[len(p) + 1:]
+    if raw in CUSTOM_PROVIDERS:
+        return raw, custom_providers_config()[raw]["model"]
+    return "", raw
 
 # Speech-to-text model for voice input (Groq-hosted Whisper). Turbo = fastest +
 # very accurate; far better than the local faster-whisper "base" model.
@@ -81,7 +96,7 @@ STT_MODEL = "whisper-large-v3-turbo"
 # a voice assistant; 3.5-flash returns in ~0.9-1.6s and is a newer generation.
 # Groq's Llama stays an automatic fallback (used if Vertex is unavailable) and
 # remains selectable in Settings; gpt-oss-120b stays selectable for deep reasoning.
-DEFAULT_MODEL = "gemini-3.5-flash"
+DEFAULT_MODEL = "auto"
 
 # ── "auto" model routing ──────────────────────────────────────────────────────
 # When the user selects the "auto" model, we pick the best concrete model PER
@@ -194,7 +209,7 @@ _http_client: "httpx.AsyncClient | None" = None
 def _client() -> "httpx.AsyncClient":
     global _http_client
     if _http_client is None or _http_client.is_closed:
-        _http_client = httpx.AsyncClient(timeout=_REQUEST_TIMEOUT)
+        _http_client = httpx.AsyncClient(timeout=openai_compat.DEFAULT_TIMEOUT)
     return _http_client
 
 
@@ -572,6 +587,16 @@ DEFAULT_OVERLAY = {
 
 DEFAULT_CONFIG = {
     "model": DEFAULT_MODEL,
+    "ai_provider": "auto",
+    "provider_priority": list(DEFAULT_PROVIDER_PRIORITY),
+    "providers": {
+        pid: {
+            "enabled": True,
+            "base_url": meta["base_url"],
+            "model": meta["model"],
+        }
+        for pid, meta in CUSTOM_PROVIDERS.items()
+    },
     "tts": "piper",          # offline neural British voice — free, unlimited
     "model_override": None,
     # Directories JARVIS's read-only terminal may list / read from. Empty by
@@ -1031,7 +1056,7 @@ _config: dict = {}
 # and the STT / vision-OCR callers already depend on.
 _groq_keys: "list[str]" = []
 _gemini_keys: "list[str]" = []
-_extra_keys: "dict[str, list[str]]" = {p: [] for p in PREFIXED_PROVIDERS}
+_extra_keys: "dict[str, list[str]]" = {p: [] for p in ALL_PREFIXED_PROVIDERS}
 
 
 def _load_keys() -> None:
@@ -1039,7 +1064,7 @@ def _load_keys() -> None:
     global _api_key, _gemini_key, _groq_keys, _gemini_keys
     _groq_keys = app_secrets.get_list("groq_api_key")
     _gemini_keys = app_secrets.get_list("gemini_api_key")
-    for p in PREFIXED_PROVIDERS:
+    for p in ALL_PREFIXED_PROVIDERS:
         _extra_keys[p] = app_secrets.get_list(f"{p}_api_key")
     _api_key = _groq_keys[0] if _groq_keys else ""
     _gemini_key = _gemini_keys[0] if _gemini_keys else ""
@@ -1050,6 +1075,8 @@ def _load_keys() -> None:
 def _provider_for(model: str) -> str:
     if _is_local_model(model):
         return "ollama"
+    if chatgpt_browser.is_chatgpt_browser_model(model):
+        return chatgpt_browser.PROVIDER_ID
     prefixed, _ = split_model(model)
     if prefixed:
         return prefixed
@@ -1061,6 +1088,136 @@ def _provider_for(model: str) -> str:
 _NO_TOOLS_MODELS: set = set()
 
 
+def custom_providers_config() -> dict:
+    """Normalized custom provider configuration merged with defaults."""
+    raw = _config.get("providers") if isinstance(_config.get("providers"), dict) else {}
+    out: dict = {}
+    for pid, meta in CUSTOM_PROVIDERS.items():
+        pcfg = raw.get(pid) if isinstance(raw.get(pid), dict) else {}
+        base_url = str(pcfg.get("base_url") or meta["base_url"]).strip().rstrip("/") or meta["base_url"]
+        model = str(pcfg.get("model") or meta["model"]).strip() or meta["model"]
+        enabled = bool(pcfg.get("enabled", True))
+        out[pid] = {"enabled": enabled, "base_url": base_url, "model": model}
+        OPENAI_COMPAT[pid] = base_url
+    return out
+
+
+def provider_priority() -> "list[str]":
+    """Ordered list of custom provider IDs, defaulting to Vireonix → OVH Qwen → Kilo."""
+    raw = _config.get("provider_priority")
+    ordered: list[str] = []
+    if isinstance(raw, list):
+        for item in raw:
+            pid = str(item or "").strip().lower()
+            if pid in CUSTOM_PROVIDERS and pid not in ordered:
+                ordered.append(pid)
+    for pid in DEFAULT_PROVIDER_PRIORITY:
+        if pid not in ordered:
+            ordered.append(pid)
+    return ordered
+
+
+def enabled_custom_providers() -> "list[str]":
+    cfg = custom_providers_config()
+    return [pid for pid in provider_priority() if cfg[pid]["enabled"]]
+
+
+def custom_provider_model(pid: str) -> str:
+    cfg = custom_providers_config()
+    model = cfg.get(pid, {}).get("model") or CUSTOM_PROVIDERS[pid]["model"]
+    return f"{pid}:{model}"
+
+
+def _custom_routing_active() -> bool:
+    """True when custom OpenAI-compatible provider routing is active."""
+    if provider_mode() == "offline":
+        return False
+    if "providers" in _config or "ai_provider" in _config:
+        return bool(enabled_custom_providers())
+    if _provider_for(_selected_model) in CUSTOM_PROVIDERS or chatgpt_browser.is_chatgpt_browser_model(_selected_model):
+        return True
+    return False
+
+
+_allow_browser_ctx: contextvars.ContextVar[bool] = contextvars.ContextVar("_allow_browser_ctx", default=False)
+
+
+def _chatgpt_browser_selected() -> bool:
+    ai_prov = str(_config.get("ai_provider") or "").strip().lower()
+    return (
+        ai_prov == chatgpt_browser.PROVIDER_ID
+        or chatgpt_browser.is_chatgpt_browser_model(_selected_model)
+    )
+
+
+_DIRECT_CMD_RE = re.compile(
+    r"^(?:hey\s+jarvis[,:\s]+)?(?:please\s+)?(?:open|close|launch|start|stop|quit|exit|"
+    r"play|pause|resume|unpause|skip|rewind|search|google|look\s+up|find|check|visit|"
+    r"go\s+to|navigate|browse|set|turn|mute|unmute|increase|decrease|raise|lower|"
+    r"volume|lock|shut\s*down|shutdown|restart|reboot|sleep|hibernate|delete|remove|"
+    r"remember|forget|click|type|press|scroll|take\s+(?:a\s+)?screenshot|capture|"
+    r"record|remind|timer|schedule)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_TOOL_PHRASE_RE = re.compile(
+    r"\b(?:search\s+(?:google|youtube|the\s+web)|open\s+(?:chrome|notepad|vs\s*code|"
+    r"calculator|spotify|settings)|increase\s+volume|decrease\s+volume|mute\s+volume)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_conversational_for_browser(text: str) -> bool:
+    """True only for compatible conversational requests (never direct PC/system/browser commands)."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if _DIRECT_CMD_RE.match(t) or _EXPLICIT_TOOL_PHRASE_RE.search(t):
+        return False
+    return True
+
+
+def set_ai_provider(provider: str) -> str:
+    p = str(provider or "auto").strip().lower()
+    if p != "auto" and p not in CUSTOM_PROVIDERS and p != chatgpt_browser.PROVIDER_ID:
+        p = "auto"
+    _config["ai_provider"] = p
+    _save_config(_config)
+    return p
+
+
+def set_provider_priority(priority: list) -> "list[str]":
+    ordered: list[str] = []
+    for item in priority or []:
+        pid = str(item or "").strip().lower()
+        if pid in CUSTOM_PROVIDERS and pid not in ordered:
+            ordered.append(pid)
+    for pid in DEFAULT_PROVIDER_PRIORITY:
+        if pid not in ordered:
+            ordered.append(pid)
+    _config["provider_priority"] = ordered
+    _save_config(_config)
+    return ordered
+
+
+def set_providers(patch: dict) -> dict:
+    cfg = custom_providers_config()
+    if isinstance(patch, dict):
+        for pid, pdata in patch.items():
+            if pid not in CUSTOM_PROVIDERS or not isinstance(pdata, dict):
+                continue
+            cur = dict(cfg[pid])
+            if "enabled" in pdata:
+                cur["enabled"] = bool(pdata["enabled"])
+            if "base_url" in pdata and str(pdata["base_url"]).strip():
+                cur["base_url"] = str(pdata["base_url"]).strip().rstrip("/")
+            if "model" in pdata and str(pdata["model"]).strip():
+                cur["model"] = str(pdata["model"]).strip()
+            cfg[pid] = cur
+    _config["providers"] = cfg
+    _save_config(_config)
+    return custom_providers_config()
+
+
 def tools_enabled(model: str) -> bool:
     """Whether to drive this model with NATIVE function/tool calling rather than
     the legacy ``[ACTION]`` text tags. The seam Phase-4 ``provider_mode`` plugs
@@ -1068,6 +1225,7 @@ def tools_enabled(model: str) -> bool:
 
       • gemini / gemma  → True (functionDeclarations over generateContent)
       • groq            → True except a small deny-list
+      • custom/prefixed → True unless marked unsupported
       • ollama:/local:/unknown → False (no reliable tool support → tag fallback)
     """
     if not _config.get("native_tools", True):
@@ -1080,6 +1238,10 @@ def tools_enabled(model: str) -> bool:
         return not gemini_bridge.is_native_audio_model(model) and model_ranker.tools_ok(model)
     if prov == "groq":
         return m not in _NO_TOOLS_MODELS and model_ranker.tools_ok(model)
+    if prov == chatgpt_browser.PROVIDER_ID:
+        return False
+    if prov in CUSTOM_PROVIDERS:
+        return bool(CUSTOM_PROVIDERS[prov]["capabilities"].get("tools", True)) and model_ranker.tools_ok(model)
     if prov in PREFIXED_PROVIDERS:
         return model_ranker.tools_ok(model)
     return False
@@ -1231,18 +1393,45 @@ def _ranked_ladder(text: str = "", task_tier: str = "") -> "list[str]":
                                available=available)
 
 
-def resolve_model(text: str = "", task_tier: str = "") -> str:
+def resolve_model(text: str = "", task_tier: str = "", *, allow_browser: bool = False) -> str:
     """The concrete model id to use for this turn.
 
     In OFFLINE mode every turn routes to a local Ollama model (no cloud calls).
-    Otherwise returns the selected model unchanged unless it's "auto", in which case
-    we pick a tier by task COMPLEXITY: trivial greetings → fast; everyday commands &
-    Q&A → mid; genuinely complex / multi-step / deep-reasoning turns → flagship.
-    Native tools (Phase 1) make even simple commands reliable on the mid tier, so a
-    lone command no longer forces the flagship the way the old binary heuristic did."""
+    When custom OpenAI-compatible providers are active, "auto" routes in priority
+    order (default: vireonix_ai → ovh_qwen → kilo_ai) and picks the first usable
+    route. ChatGPT Browser is used only when explicitly selected and only for
+    compatible conversational turns (allow_browser=True and non-command text).
+    """
     if provider_mode() == "offline":
         return _offline_model()
-    if task_tier or (_selected_model or "").lower() == AUTO_MODEL:
+    sel = (_selected_model or "").strip()
+    if _chatgpt_browser_selected():
+        if (allow_browser or _allow_browser_ctx.get()) and _is_conversational_for_browser(text):
+            return chatgpt_browser.MODEL_ID
+        # Non-conversational / command / internal turns fall through to automatic API providers.
+        enabled = enabled_custom_providers()
+        for pid in enabled:
+            m = custom_provider_model(pid)
+            if any(quota.usable(quota.Route(pid, m, i)) for i in range(len(_keys_for(pid)))):
+                return m
+        if enabled:
+            return custom_provider_model(enabled[0])
+    if sel in CUSTOM_PROVIDERS:
+        return custom_provider_model(sel)
+    if _custom_routing_active() and (sel.lower() == AUTO_MODEL or not sel):
+        ai_prov = str(_config.get("ai_provider") or "auto").strip().lower()
+        enabled = enabled_custom_providers()
+        if ai_prov in enabled:
+            return custom_provider_model(ai_prov)
+        for pid in enabled:
+            m = custom_provider_model(pid)
+            if any(quota.usable(quota.Route(pid, m, i)) for i in range(len(_keys_for(pid)))):
+                return m
+        if enabled:
+            return custom_provider_model(enabled[0])
+    if _custom_routing_active() and sel.lower() != AUTO_MODEL:
+        return sel
+    if task_tier or sel.lower() == AUTO_MODEL:
         ranked = _ranked_ladder(text, task_tier)
         if ranked:
             # The first model with a route that isn't benched right now.
@@ -1253,8 +1442,8 @@ def resolve_model(text: str = "", task_tier: str = "") -> str:
             return ranked[0]
     if task_tier:
         return _task_tier_model(task_tier)
-    if (_selected_model or "").lower() != AUTO_MODEL:
-        return _selected_model
+    if sel.lower() != AUTO_MODEL:
+        return sel
     gemini = vertex_auth.enabled() or bool(_gemini_key)
     # Trivial greetings/acks: the cheapest, fastest model (no tools attached).
     if _is_trivial_turn(text):
@@ -1320,10 +1509,17 @@ _FATAL_STATUSES = (401, 403, 404)
 def _keys_for(provider: str) -> "list[str]":
     """Credentials that can serve this provider, in the order the user entered them.
 
-    Vertex ADC is keyless — when it's the only Google path, one empty-string entry
-    represents it (gemini_bridge treats "" as "use ADC"), so the ladder can carry a
-    Vertex route without special-casing it everywhere.
+    Custom providers (vireonix_ai, ovh_qwen, kilo_ai) work keyless by default
+    (represented as [""]) and use optional configured API keys when supplied.
+    Vertex ADC is also keyless when active.
     """
+    if provider == chatgpt_browser.PROVIDER_ID:
+        return [""]
+    if provider in CUSTOM_PROVIDERS:
+        if not custom_providers_config()[provider]["enabled"]:
+            return []
+        keys = list(_extra_keys.get(provider) or [])
+        return keys if keys else [""]
     if provider == "gemini":
         if _gemini_keys:
             return list(_gemini_keys)
@@ -1331,7 +1527,7 @@ def _keys_for(provider: str) -> "list[str]":
     if provider == "groq":
         return list(_groq_keys)
     if provider in PREFIXED_PROVIDERS:
-        return list(_extra_keys[provider])
+        return list(_extra_keys.get(provider) or [])
     if provider == "ollama":
         return [""]
     return []
@@ -1345,21 +1541,30 @@ def _credential(route: "quota.Route") -> str:
 def _model_ladder(text: str = "", pinned: str = "", task_tier: str = "") -> "list[str]":
     """Models to try for this turn, best first.
 
-    Head: ``pinned`` when a caller already knows the model it wants (the autopilot
-    passes its own), else whatever resolve_model() picked. Tail: the smart-routing
-    ranking when one exists (good-enough tier first, then stronger, then weaker —
-    across every provider); before the first ranking, the legacy degradation — the
-    SAME provider's other tiers, then the other provider's. A local model closes
-    the list when one is installed. Answering on a smaller model beats telling the
-    user to come back later.
+    When custom providers are active, compatible text inference walks only the
+    configured custom provider priority chain (default: vireonix_ai → ovh_qwen →
+    kilo_ai), without silently falling back to legacy third-party providers.
     """
-    # ``pinned`` may be several models: a caller's own preference order (the
-    # autopilot's fast or vision lane), tried before the general ladder.
     heads = [p.strip() for p in ((pinned,) if isinstance(pinned, str) else (pinned or ()))
              if p and p.strip()]
     primary = heads[0] if heads else resolve_model(text, task_tier)
     if provider_mode() == "offline":
         return [primary]
+
+    if _custom_routing_active() or _provider_for(primary) == chatgpt_browser.PROVIDER_ID:
+        custom_chain = [custom_provider_model(pid) for pid in enabled_custom_providers()]
+        if not heads:
+            if (_provider_for(primary) in (*CUSTOM_PROVIDERS, chatgpt_browser.PROVIDER_ID)
+                    or (_selected_model or "").lower() == AUTO_MODEL):
+                ordered_custom = [primary, *[m for m in custom_chain if m != primary]]
+                return [m for m in map(quota.live_model, ordered_custom) if m]
+        elif all(_provider_for(h) in CUSTOM_PROVIDERS for h in heads):
+            chain = [*heads, *[m for m in custom_chain if m not in heads]]
+            ordered: "list[str]" = []
+            for model in map(quota.live_model, chain):
+                if model and model not in ordered:
+                    ordered.append(model)
+            return ordered
 
     ranked = _ranked_ladder(text, task_tier)
     if ranked:
@@ -1717,16 +1922,17 @@ async def initialize():
     except Exception as exc:  # noqa: BLE001
         print(f"[Memory] couldn't restore history: {exc}")
 
+    custom_providers_config()  # sync custom provider URLs into OPENAI_COMPAT
     if not has_llm_credentials():
-        await emit("warning", "No API keys configured yet — add your Groq and/or "
-                              "Gemini key in the setup screen or Settings.")
-        print("[LLM] WARNING: no API keys — requests will fail until one is added.")
+        await emit("warning", "No AI providers enabled or API keys configured yet — check Settings.")
+        print("[LLM] WARNING: no providers/keys — requests will fail until one is configured.")
+    elif enabled_custom_providers():
+        print(f"[LLM] Custom provider priority: {' → '.join(enabled_custom_providers())}", flush=True)
     elif vertex_auth.enabled():
         print(f"[Vertex] ADC active — project: {vertex_auth.project() or '(quota project)'}")
 
-    # Best-effort connectivity / key check so we fail loud at startup, not on
-    # the first user prompt.
-    if _api_key:
+    # Best-effort connectivity / key check for Groq when Groq is active/configured.
+    if _api_key and _provider_for(resolve_model()) == "groq":
         try:
             model_to_check = resolve_model()
             async with httpx.AsyncClient(timeout=10) as client:
@@ -1736,10 +1942,10 @@ async def initialize():
                 )
                 if resp.status_code == 200:
                     ids = [m["id"] for m in resp.json().get("data", [])]
-                    if _provider_for(model_to_check) == "groq" and model_to_check not in ids:
+                    if model_to_check not in ids:
                         print(f"[Groq] WARNING: model '{model_to_check}' not in "
                               f"this plan's list; using it anyway.")
-                    print(f"[Groq] Connected.")
+                    print("[Groq] Connected.")
                 elif resp.status_code in (401, 403):
                     await emit("warning", "Groq API key rejected (401/403). Check the key.")
                     print(f"[Groq] Auth failed: {resp.status_code}")
@@ -1860,19 +2066,22 @@ def get_gemini_key() -> str:
 
 def _key_for(model: str) -> str:
     """A usable credential for this model's provider, as a truthiness GATE (not
-    necessarily a literal key). Gemini is usable with a Gemini API key OR Vertex
-    ADC — so when only Vertex is configured, return a sentinel so callers that
-    gate on `_key_for(...)` don't reject a perfectly valid key-less Vertex setup.
-    (The sentinel is never sent on the wire; the Gemini bridge fetches the ADC
-    token itself.) Local Ollama models need no key — a sentinel keeps the
-    "no LLM configured" guard from rejecting a valid offline setup."""
+    necessarily a literal key). Custom providers work keyless by default (or with
+    an optional API key). Gemini is usable with a Gemini API key OR Vertex ADC.
+    Local Ollama models need no key."""
     if _is_local_model(model):
         return "ollama"
     provider = _provider_for(model)
+    if provider == chatgpt_browser.PROVIDER_ID:
+        return "browser-mediated"
+    if provider in CUSTOM_PROVIDERS:
+        if not custom_providers_config()[provider]["enabled"]:
+            return ""
+        return (_extra_keys.get(provider) or ["keyless"])[0]
     if provider == "gemini":
         return _gemini_key or ("vertex" if vertex_auth.enabled() else "")
     if provider in PREFIXED_PROVIDERS:
-        return (_extra_keys[provider] or [""])[0]
+        return (_extra_keys.get(provider) or [""])[0]
     return _api_key
 
 
@@ -1882,9 +2091,11 @@ def _active_key() -> str:
 
 
 def has_llm_credentials() -> bool:
-    """True when at least one LLM path is configured (Groq key, Gemini key, or Vertex
-    ADC). Offline mode needs no cloud credential — a local Ollama model is enough."""
+    """True when at least one LLM path is configured (enabled custom provider,
+    Groq key, Gemini key, Vertex ADC, or offline mode)."""
     if provider_mode() == "offline":
+        return True
+    if _custom_routing_active() and enabled_custom_providers():
         return True
     return bool(_api_key or _gemini_key or vertex_auth.enabled()
                 or any(_extra_keys.values()))
@@ -1978,8 +2189,13 @@ def get_sysinfo() -> dict:
         # is invisible and there's no way to tell a saved second key took effect.
         "groq_key_count": len(_groq_keys),
         "gemini_key_count": len(_gemini_keys),
-        **{f"has_{p}_key": bool(_extra_keys[p]) for p in PREFIXED_PROVIDERS},
-        **{f"{p}_key_count": len(_extra_keys[p]) for p in PREFIXED_PROVIDERS},
+        "ai_provider": _config.get("ai_provider", "auto"),
+        "provider_priority": provider_priority(),
+        "providers": custom_providers_config(),
+        "has_custom_providers": bool(enabled_custom_providers()) if _custom_routing_active() else False,
+        "provider_health": openai_compat.health_snapshot(provider_priority()),
+        **{f"has_{p}_key": bool(_extra_keys.get(p)) for p in ALL_PREFIXED_PROVIDERS},
+        **{f"{p}_key_count": len(_extra_keys.get(p) or ()) for p in ALL_PREFIXED_PROVIDERS},
         # Smart routing: the LLM-made ranking the auto router walks (model_ranker).
         "routing": model_ranker.summary(),
         # Which routes are benched and why (llm/quota.py). Purely diagnostic, but
@@ -2191,13 +2407,7 @@ async def summarize_error(raw: str, context: str = "") -> str:
     raw = (raw or "").strip()
     if not raw:
         return ""
-    # A cheap, reliable model — prefer Groq's fast Llama, else Gemini Flash-Lite
-    # (Vertex ADC counts as Gemini-capable even without an API key).
-    model = _AUTO_FAST_GROQ if _api_key else (
-        _AUTO_FAST_GEMINI if (_gemini_key or vertex_auth.enabled()) else "")
     fallback = raw if len(raw) <= 160 else raw[:157].rstrip() + "…"
-    if not model:
-        return fallback
     system = (
         "You are JARVIS. The user's last action just failed. In ONE short, calm "
         "sentence of plain English, tell them what went wrong and — only if it's "
@@ -2205,6 +2415,17 @@ async def summarize_error(raw: str, context: str = "") -> str:
         "no jargon, no quotes. Address them as 'sir'. Keep it under 25 words."
     )
     user = (f"What I was doing: {context}\n" if context else "") + f"The raw error: {raw}"
+    if _custom_routing_active() and enabled_custom_providers():
+        try:
+            out = await quick_completion(system, user, max_tokens=80, temperature=0.2)
+            return (out or "").strip() or fallback
+        except Exception as exc:  # noqa: BLE001
+            print(f"[LLM] summarize_error failed: {exc}", flush=True)
+            return fallback
+    model = _AUTO_FAST_GROQ if _api_key else (
+        _AUTO_FAST_GEMINI if (_gemini_key or vertex_auth.enabled()) else "")
+    if not model:
+        return fallback
     msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     try:
         if _provider_for(model) == "gemini":
@@ -2245,6 +2466,8 @@ def get_autopilot_model() -> str:
     # browser/desktop tasks work with no cloud calls (text-only — no vision-first).
     if provider_mode() == "offline":
         return _offline_model()
+    if _custom_routing_active() and enabled_custom_providers():
+        return custom_provider_model(enabled_custom_providers()[0])
     if vertex_auth.enabled() or _gemini_key:
         return _AUTO_BIG_GEMINI
     if _api_key:
@@ -2433,6 +2656,8 @@ def _lane_candidates(lane: str) -> "list[str]":
     for the fast lane, and for the vision lane by observed speed band, then score."""
     if str(_config.get("autopilot_model") or "").strip() or provider_mode() == "offline":
         return []
+    if lane == "fast" and _custom_routing_active():
+        return [custom_provider_model(pid) for pid in enabled_custom_providers()]
     providers = _FAST_PROVIDERS if lane == "fast" else _EYES_PROVIDERS
     state = model_ranker.load() if model_ranker.has_ranking() else None
     if state:
@@ -2522,13 +2747,31 @@ def _text_only_messages(messages: list) -> list:
 
 async def _complete(route: "quota.Route", messages: list, max_tokens: int,
                     temperature: float, thinking_budget=None,
-                    timeout: "float | None" = None) -> str:
+                    timeout: "float | None" = None,
+                    tools: "list | None" = None,
+                    tool_choice: "str | dict | None" = None,
+                    response_format: "dict | None" = None,
+                    tool_sink: "list | None" = None,
+                    max_retries: int = 0) -> str:
     """One non-streaming completion on ONE route.
 
     The single place a cloud/local provider distinction lives for the ladder.
-    Records what the response said about remaining quota, and raises RouteError —
-    never a provider-specific exception — so the caller's loop stays uniform.
+    Records what the response said about remaining quota and provider health,
+    and raises RouteError — never a provider-specific exception. Cancellation
+    propagates immediately without benching or retrying.
     """
+    if route.provider == chatgpt_browser.PROVIDER_ID:
+        try:
+            out = await chatgpt_browser.complete_conversational(messages)
+        except asyncio.CancelledError:
+            raise
+        except chatgpt_browser.ChatGPTBrowserError as exc:
+            openai_compat.record_health(route.provider, False, 0, str(exc))
+            raise RouteError(str(exc), status=0, detail=str(exc)) from exc
+        openai_compat.record_health(route.provider, True, 200)
+        quota.on_success(route)
+        return out
+
     if route.provider == "ollama":
         name = route.model.split(":", 1)[1] if ":" in route.model else route.model
         out = await _ollama_chat(_text_only_messages(messages), name,
@@ -2551,47 +2794,72 @@ async def _complete(route: "quota.Route", messages: list, max_tokens: int,
         quota.on_success(route)
         return (out or "").strip()
 
-    url, headers, payload = _openai_request(route, messages, max_tokens, temperature,
-                                            stream=False)
-    post_kw = {"headers": headers, "json": payload}
-    if timeout is not None:
-        post_kw["timeout"] = timeout
+    url, headers, payload = _openai_request(
+        route, messages, max_tokens, temperature, stream=False,
+        tools=tools, tool_choice=tool_choice, response_format=response_format,
+    )
     try:
-        resp = await _client().post(url, **post_kw)
+        resp = await openai_compat.post_with_retries(
+            _client(), url, headers, payload,
+            timeout=timeout, max_retries=max_retries,
+        )
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:  # noqa: BLE001 — transport, not quota
-        raise RouteError(f"{type(exc).__name__}: {exc}") from exc
+        msg = f"{type(exc).__name__}: {exc}"
+        openai_compat.record_health(route.provider, False, 0, msg)
+        raise RouteError(msg) from exc
 
     quota.note_response(route, resp.status_code, resp.headers)
     if resp.status_code != 200:
+        detail = (resp.text or "")[:2000]
+        openai_compat.record_health(route.provider, False, resp.status_code, detail)
         raise RouteError(f"{route.provider} HTTP {resp.status_code}",
                          status=resp.status_code,
-                         retry_after=_retry_after(resp), detail=resp.text[:2000])
+                         retry_after=_retry_after(resp), detail=detail)
+    try:
+        raw_json = resp.json()
+        parsed = openai_compat.parse_completion_response(raw_json)
+    except Exception as exc:  # noqa: BLE001 — invalid JSON / malformed response
+        msg = f"Invalid completion response: {exc}"
+        openai_compat.record_health(route.provider, False, resp.status_code, msg)
+        raise RouteError(msg, status=0, detail=msg) from exc
+
+    if tool_sink is not None and parsed["tool_calls"]:
+        tool_sink.extend(parsed["tool_calls"])
+    openai_compat.record_health(route.provider, True, 200)
     quota.on_success(route)
-    return (resp.json()["choices"][0]["message"].get("content") or "").strip()
+    return parsed["content"]
 
 
 def _openai_request(route: "quota.Route", messages: list, max_tokens: int,
-                    temperature: float, stream: bool) -> "tuple[str, dict, dict]":
-    """(url, headers, payload) for an OpenAI-compatible provider. Groq keeps its
-    exact historical payload (max_completion_tokens + reasoning_effort on gpt-oss);
-    the others get the portable subset — Mistral documents only ``max_tokens``, and
-    an unknown field is a 400 on the strict ones."""
-    payload = {"model": split_model(route.model)[1], "messages": messages,
-               "temperature": temperature, "stream": stream}
-    if route.provider == "groq":
-        payload["max_completion_tokens"] = max_tokens
-        _add_reasoning(payload)
-    elif route.provider == "openai":
-        # OpenAI's reasoning models (o-series, gpt-5) reject max_tokens and any
-        # non-default temperature with a 400.
-        payload["max_completion_tokens"] = max_tokens
-        if re.match(r"(o\d|gpt-5)", payload["model"]):
-            payload.pop("temperature")
-    else:
-        payload["max_tokens"] = max_tokens
-    headers = {"Authorization": f"Bearer {_credential(route)}",
-               "Content-Type": "application/json"}
-    return f"{OPENAI_COMPAT[route.provider]}/chat/completions", headers, payload
+                    temperature: float, stream: bool, *,
+                    tools: "list | None" = None,
+                    tool_choice: "str | dict | None" = None,
+                    response_format: "dict | None" = None) -> "tuple[str, dict, dict]":
+    """(url, headers, payload) for an OpenAI-compatible provider."""
+    base_url = (
+        custom_providers_config()[route.provider]["base_url"]
+        if route.provider in CUSTOM_PROVIDERS
+        else OPENAI_COMPAT[route.provider]
+    )
+    _, model_id = split_model(route.model)
+    if route.provider in CUSTOM_PROVIDERS and not model_id:
+        model_id = custom_providers_config()[route.provider]["model"]
+    return openai_compat.build_chat_request(
+        route.provider,
+        model_id,
+        base_url,
+        _credential(route),
+        messages,
+        max_tokens,
+        temperature,
+        stream,
+        tools=tools,
+        tool_choice=tool_choice,
+        response_format=response_format,
+        reasoning_effort=_REASONING_EFFORT,
+    )
 
 
 def _retry_after(resp) -> "float | None":
@@ -2697,33 +2965,37 @@ async def quick_completion(system: str, user: str, model: str = "",
 
 
 async def send_prompt(text: str, task_tier: str = "") -> str:
-    model = resolve_model(text, task_tier)
-    if not _key_for(model):
-        return "I'm not connected to an LLM yet — no API key is configured."
+    tok = _allow_browser_ctx.set(True)
+    try:
+        model = resolve_model(text, task_tier)
+        if not _key_for(model):
+            return "I'm not connected to an LLM yet — no API key is configured."
 
-    messages = [*_system_messages(text), *_history_for_prompt(model=model, text=text),
-                {"role": "user", "content": text}]
+        messages = [*_system_messages(text), *_history_for_prompt(model=model, text=text),
+                    {"role": "user", "content": text}]
 
-    temperature = _temperature_for(text)
-    max_tokens = _max_tokens_for(text, model=model)
+        temperature = _temperature_for(text)
+        max_tokens = _max_tokens_for(text, model=model)
 
-    # When every route is benched, the walk yields nothing and the turn ends in
-    # _exhausted — the ONLY path that mentions a rate limit, with a real time.
-    full_response = ""
-    skip_models: "set[str]" = set()
-    async for route in _walk_routes(text, task_tier=task_tier, skip=skip_models):
-        try:
-            full_response = await _complete(
-                route, messages, max_tokens, temperature,
-                thinking_budget=_gemini_thinking_budget(route.model, text))
-        except RouteError as exc:
-            print(f"[LLM] {route.provider}/{route.model} failed: {exc}", flush=True)
-            if _bench_route(route, exc.status, exc.detail, exc.retry_after):
-                skip_models.add(route.model)
-            continue
-        if full_response:
-            break
-        _bench_route(route, 0, "empty completion")
+        # When every route is benched, the walk yields nothing and the turn ends in
+        # _exhausted — the ONLY path that mentions a rate limit, with a real time.
+        full_response = ""
+        skip_models: "set[str]" = set()
+        async for route in _walk_routes(text, task_tier=task_tier, skip=skip_models):
+            try:
+                full_response = await _complete(
+                    route, messages, max_tokens, temperature,
+                    thinking_budget=_gemini_thinking_budget(route.model, text))
+            except RouteError as exc:
+                print(f"[LLM] {route.provider}/{route.model} failed: {exc}", flush=True)
+                if _bench_route(route, exc.status, exc.detail, exc.retry_after):
+                    skip_models.add(route.model)
+                continue
+            if full_response:
+                break
+            _bench_route(route, 0, "empty completion")
+    finally:
+        _allow_browser_ctx.reset(tok)
 
     if not full_response:
         return _exhausted(text)
@@ -3109,6 +3381,19 @@ async def _stream_route(route: "quota.Route", messages: list, max_tokens: int,
     the only kind the ladder can retry, since a partially-streamed reply can't be
     cleanly restarted on another model.
     """
+    if route.provider == chatgpt_browser.PROVIDER_ID:
+        try:
+            reply = await chatgpt_browser.complete_conversational(messages)
+        except asyncio.CancelledError:
+            raise
+        except chatgpt_browser.ChatGPTBrowserError as exc:
+            openai_compat.record_health(route.provider, False, 0, str(exc))
+            raise RouteError(str(exc), status=0, detail=str(exc)) from exc
+        openai_compat.record_health(route.provider, True, 200)
+        quota.on_success(route)
+        yield reply, reply
+        return
+
     if route.provider == "ollama":
         async for delta, full in _ollama_stream(messages, route.model, max_tokens,
                                                 temperature, False, text):
@@ -3149,20 +3434,16 @@ async def _stream_route(route: "quota.Route", messages: list, max_tokens: int,
                 # so later action turns route past it instead of re-paying this 400.
                 if use_tools and resp.status_code == 400 and _rejects_tools(resp.text):
                     model_ranker.mark_no_tools(route.model)
+                detail = (resp.text or "")[:2000]
+                openai_compat.record_health(route.provider, False, resp.status_code, detail)
                 raise RouteError(f"{route.provider} HTTP {resp.status_code}",
                                  status=resp.status_code,
                                  retry_after=_retry_after(resp),
-                                 detail=resp.text[:2000])
-            async for line in resp.aiter_lines():
-                if not line or not line.startswith("data:"):
-                    continue
-                data = line[len("data:"):].strip()
-                if data == "[DONE]":
-                    break
+                                 detail=detail)
+            async for obj in openai_compat.iter_sse_chunks(resp):
                 try:
-                    obj = json.loads(data)
                     dlt = obj["choices"][0].get("delta") or {}
-                except (json.JSONDecodeError, KeyError, IndexError):
+                except (KeyError, IndexError, TypeError):
                     continue
                 # Reassemble streamed OpenAI tool-call fragments (name arrives
                 # once, arguments stream as a JSON string across chunks).
@@ -3182,12 +3463,17 @@ async def _stream_route(route: "quota.Route", messages: list, max_tokens: int,
                     full += delta
                     yield delta, full
             _flush_tool_acc(tool_acc, tool_sink)
+    except asyncio.CancelledError:
+        raise
     except RouteError:
         raise
     except Exception as exc:  # noqa: BLE001 — transport/parse, not quota
         if full:
             return          # partial reply already delivered; keep what we have
-        raise RouteError(f"{type(exc).__name__}: {exc}") from exc
+        msg = f"{type(exc).__name__}: {exc}"
+        openai_compat.record_health(route.provider, False, 0, msg)
+        raise RouteError(msg) from exc
+    openai_compat.record_health(route.provider, True, 200)
     quota.on_success(route)
 
 
@@ -3229,6 +3515,16 @@ async def _stream_prompt(text: str, record_history: bool = True, slim: bool = Fa
     it still carries more history than Groq (see ``_slim_history_turns``). The
     action catalog is omitted in slim mode to save tokens.
     """
+    tok = _allow_browser_ctx.set(bool(record_history and not slim))
+    try:
+        async for delta, full in _stream_prompt_inner(text, record_history, slim, tool_sink, task_tier):
+            yield delta, full
+    finally:
+        _allow_browser_ctx.reset(tok)
+
+
+async def _stream_prompt_inner(text: str, record_history: bool = True, slim: bool = False,
+                               tool_sink: "list | None" = None, task_tier: str = ""):
     model = resolve_model(text, task_tier)
     if not _key_for(model):
         msg = "I'm not connected to an LLM yet — no API key is configured."
@@ -3368,10 +3664,9 @@ def _fallback_greeting() -> str:
 
 
 def _greeting_model() -> str:
-    """The model used for the startup greeting. A 1-2 sentence hello doesn't need
-    the flagship, so prefer the FASTEST available path: Gemini Flash-Lite (no
-    thinking channel, lowest latency) on Vertex/Gemini, else Groq's quick model.
-    This is independent of the user's chat model — the greeting is isolated."""
+    """The model used for the startup greeting."""
+    if _custom_routing_active() and enabled_custom_providers():
+        return resolve_model()
     if vertex_auth.enabled() or _gemini_key:
         return _AUTO_FAST_GEMINI
     if _api_key:
@@ -3387,6 +3682,17 @@ async def _run_greeting(model: str, greet_msgs: list) -> str:
             max_tokens=200, temperature=0.7,
             thinking_budget=_gemini_thinking_budget(model, ""))
         return (out or "").strip()
+    if _provider_for(model) in CUSTOM_PROVIDERS:
+        async for route in _walk_routes("Greet me now."):
+            try:
+                out = await _complete(route, greet_msgs, max_tokens=200, temperature=0.7,
+                                      timeout=_GREETING_TIMEOUT_S)
+                if out:
+                    return out
+            except RouteError:
+                _bench_route(route, 0, "greeting failed")
+                continue
+        return ""
     payload = _add_reasoning({
         "model": model, "messages": greet_msgs,
         "max_completion_tokens": 200, "temperature": 0.7, "stream": False,
